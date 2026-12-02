@@ -1,0 +1,1304 @@
+---
+title: "Proyecto Módulo 4: pronóstico jerárquico reconciliado"
+subtitle: "Equipo 2 · Ventas mensuales por familia, dic-2025 a nov-2026"
+author:
+  - Diana Fernanda Barbosa Dueñas
+  - Paulo Alejandro Benavides Murillo
+  - Gibran Leonardo Chávez González
+  - Diego Dueñas Martín
+lang: es
+format:
+  revealjs:
+    theme: dark
+    fig-width: 11
+    fig-height: 5.2
+    fig-align: center
+    include-in-header:
+      text: |
+        <style>
+        .reveal table { font-size: 0.55em; }
+        .reveal .smaller table { font-size: 0.62em; }
+        .reveal .slides section.level1 h1 { font-size: 1.7em; }
+        .reveal .slides section.level1.center { top: 0 !important; }
+        .reveal table th, .reveal table td { padding: 0.12em 0.45em; }
+        .reveal .nota-chica { font-size: 0.55em; color: #b8b8b8; }
+        .reveal .verif { font-size: 0.7em; color: #e6e6e6; }
+        .reveal table, .reveal table th, .reveal table td { color: #f0f0f0; border-color: #555; }
+        .reveal table thead th { border-bottom: 2px solid #888; }
+        .reveal .table-striped > tbody > tr:nth-of-type(odd) > * { --bs-table-accent-bg: #262626; --bs-table-bg-type: #262626; color: #f0f0f0; }
+        .reveal .table-hover > tbody > tr:hover > * { --bs-table-accent-bg: #333; --bs-table-bg-type: #333; color: #fff; }
+        .reveal table caption, .reveal .table caption, .reveal figcaption { color: #c8c8c8; }
+        .reveal code:not(.sourceCode) { color: #ffd479; background: #2a2a2a; padding: 0 0.15em; border-radius: 3px; }
+        .reveal img { background: transparent; }
+        </style>
+execute:
+  echo: false
+  warning: true
+  cache: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(tidyverse)
+library(fpp3)
+library(knitr)
+
+set.seed(67)
+# Apariencia oscura: el fondo de las figuras coincide con el tema `dark` de RevealJS (#191919)
+col_fondo <- "#191919"
+col_texto <- "grey90"
+col_total <- "grey92"
+col_cat <- c(Abarrotes = "#1FC28F", Mostrador = "#F07B2B", Preparados = "#56B4E9")
+col_mes <- c(Diciembre = "#F07B2B", Junio = "#56B4E9", `Otro mes` = "grey60")
+theme_oscuro <- function(base_size = 15) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      plot.background = element_rect(fill = col_fondo, color = NA),
+      panel.background = element_rect(fill = col_fondo, color = NA),
+      panel.grid.major = element_line(color = "grey28", linewidth = 0.3),
+      panel.grid.minor = element_line(color = "grey22", linewidth = 0.2),
+      text = element_text(color = col_texto),
+      axis.text = element_text(color = "grey80"),
+      strip.text = element_text(color = col_texto),
+      legend.background = element_rect(fill = col_fondo, color = NA),
+      legend.key = element_rect(fill = col_fondo, color = NA),
+      plot.caption = element_text(color = "grey70")
+    )
+}
+theme_set(theme_oscuro(15))
+update_geom_defaults("line", list(colour = col_texto))
+update_geom_defaults("point", list(colour = col_texto))
+update_geom_defaults("vline", list(colour = "grey75"))
+update_geom_defaults("hline", list(colour = "grey75"))
+knitr::opts_chunk$set(dev.args = list(bg = col_fondo))
+options(dplyr.summarise.inform = FALSE)
+
+load("datos/ventas_familia_train.RData")
+
+fin_train <- yearmonth("2024 Nov")
+inicio_test <- yearmonth("2024 Dec")
+
+# Etiquetas legibles para series, estrategias base y métodos de reconciliación
+orden_series <- c("Total", "Abarrotes", "Mostrador", "Preparados",
+                  "Bebidas", "Despensa", "Panadería", "Snacks y dulces",
+                  "Carnes frías", "Quesos", "Bocatas", "Charolas")
+etiquetar <- function(df) {
+  df |>
+    mutate(
+      nivel = case_when(
+        is_aggregated(categoria) ~ "Total",
+        is_aggregated(familia) ~ "Categoría",
+        .default = "Familia"
+      ),
+      serie = case_when(
+        is_aggregated(categoria) ~ "Total",
+        is_aggregated(familia) ~ as.character(categoria),
+        .default = as.character(familia)
+      ),
+      nivel = factor(nivel, levels = c("Total", "Categoría", "Familia")),
+      serie = factor(serie, levels = orden_series)
+    )
+}
+nombres_estrategia <- c(snaive = "SNAIVE", ets = "ETS", arima = "ARIMA",
+                        lets = "ETS en log", combo = "(ETS + ARIMA) / 2",
+                        mixta = "Mixta por serie (CV)")
+nombres_metodo <- c(base = "Sin reconciliar", bu = "Bottom-up",
+                    td_ap = "TD prop. históricas", td_fp = "TD prop. pronóstico",
+                    mo = "Middle-out", ols = "MinT OLS", wls_s = "MinT WLS estr.",
+                    wls_v = "MinT WLS var.", shr = "MinT shrink")
+
+fmt <- function(x, d = 2) formatC(x, format = "f", digits = d, big.mark = ",")
+pesos <- function(x) paste0("$", formatC(x, format = "f", digits = 0, big.mark = ","))
+```
+
+# Datos
+
+```{r}
+#| label: datos-revision
+#| include: false
+datos_tb <- ventas_familia_train |> as_tibble()
+revision <- list(
+  filas = nrow(ventas_familia_train),
+  familias = n_distinct(datos_tb$familia),
+  categorias = n_distinct(datos_tb$categoria),
+  obs_por_familia = datos_tb |> count(familia) |> pull(n) |> unique(),
+  inicio = min(datos_tb$mes),
+  fin = max(datos_tb$mes),
+  huecos = any(has_gaps(ventas_familia_train)$.gaps),
+  duplicados = nrow(duplicates(ventas_familia_train, key = c(categoria, familia), index = mes)),
+  faltantes = sum(is.na(datos_tb$total)),
+  no_positivos = sum(datos_tb$total <= 0),
+  intervalo = format(tsibble::interval(ventas_familia_train))
+)
+stopifnot(
+  revision$familias == 8, revision$categorias == 3,
+  identical(revision$obs_por_familia, 59L), !revision$huecos,
+  revision$duplicados == 0, revision$faltantes == 0, revision$no_positivos == 0
+)
+
+# Todo lo que se decide sobre los datos se estima SOLO con el entrenamiento
+familias_train <- ventas_familia_train |> filter(mes <= fin_train)
+
+# Outliers: residuo de STL robusta (en log, para comparar familias de distinta
+# escala) con la regla de 3 rangos intercuartílicos, solo en entrenamiento
+outliers_stl <- familias_train |>
+  model(stl = STL(log(total) ~ season(window = "periodic"), robust = TRUE)) |>
+  components() |>
+  as_tibble() |>
+  filter(
+    remainder < quantile(remainder, 0.25) - 3 * IQR(remainder) |
+      remainder > quantile(remainder, 0.75) + 3 * IQR(remainder),
+    .by = c(categoria, familia)
+  ) |>
+  select(categoria, familia, mes, remainder) |>
+  left_join(datos_tb, by = c("categoria", "familia", "mes"))
+
+outliers_resumen <- outliers_stl |>
+  summarise(n = n(), meses = paste(format(mes), collapse = ", "), .by = familia)
+
+# Transformaciones: lambda de Guerrero por familia, solo en entrenamiento
+lambdas <- familias_train |>
+  features(total, features = guerrero) |>
+  arrange(lambda_guerrero)
+
+# Arranque de Bocatas y picos de Charolas (para las notas)
+bocatas <- datos_tb |> filter(familia == "Bocatas") |> arrange(mes)
+charolas <- datos_tb |> filter(familia == "Charolas")
+crec <- familias_train |>
+  as_tibble() |>
+  mutate(anio = year(mes)) |>
+  filter(anio %in% c(2021, 2024), month(mes) <= 11) |>   # mismos meses: ene-nov
+  summarise(v = sum(total), .by = c(familia, anio)) |>
+  pivot_wider(names_from = anio, values_from = v, names_prefix = "a") |>
+  mutate(crec = a2024 / a2021 - 1) |>
+  arrange(desc(crec))
+```
+
+```{r}
+#| label: graf-familias
+#| fig-height: 6.1
+# Las 12 series de la jerarquía, ordenadas por nivel: total, categorías y familias
+# (cada fila de familias pertenece a una sola categoría)
+etiqueta_faceta <- function(nivel, serie) {
+  case_when(
+    nivel == "Total" ~ "TOTAL",
+    nivel == "Categoría" ~ paste("Categoría:", serie),
+    .default = as.character(serie)
+  )
+}
+niveles_faceta <- etiqueta_faceta(c("Total", rep("Categoría", 3), rep("Familia", 8)), orden_series)
+
+ventas_familia_train |>
+  aggregate_key(categoria / familia, total = sum(total)) |>
+  etiquetar() |>
+  as_tibble() |>
+  mutate(
+    faceta = factor(etiqueta_faceta(nivel, serie), levels = niveles_faceta),
+    grupo = if_else(nivel == "Total", "Total", as.character(categoria))
+  ) |>
+  ggplot(aes(x = as.Date(mes), y = total / 1000)) +
+  annotate("rect", xmin = as.Date(inicio_test) - 15, xmax = as.Date(max(datos_tb$mes)) + 15,
+           ymin = -Inf, ymax = Inf, fill = "grey22") +
+  geom_line(aes(color = grupo, linewidth = nivel)) +
+  geom_point(data = outliers_stl |>
+               mutate(faceta = factor(as.character(familia), levels = niveles_faceta)),
+             shape = 21, size = 2.4, stroke = 1, color = col_fondo, fill = "gold") +
+  facet_wrap(vars(faceta), scales = "free_y", ncol = 4) +
+  scale_color_manual(values = c(Total = col_total, col_cat),
+                     breaks = c("Total", "Abarrotes", "Mostrador", "Preparados")) +
+  scale_linewidth_manual(values = c(Total = 1.2, `Categoría` = 1, Familia = 0.6), guide = "none") +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  labs(x = NULL, y = "Miles de pesos", color = NULL,
+       caption = paste0("Fila 1: total y categorías (líneas gruesas); filas 2 y 3: las 8 familias.
+",
+                        "Gris: prueba (dic-2024 a nov-2025). Puntos: residuo STL fuera de 3·IQR (solo entrenamiento).")) +
+  theme(legend.position = "top", strip.text = element_text(face = "bold"),
+        axis.text = element_text(size = 10))
+```
+
+::: {.notes}
+Revisamos la base antes de modelar: `r revision$filas` filas, `r revision$familias` familias en `r revision$categorias` categorías, índice mensual (`r revision$intervalo`) de `r format(revision$inicio)` a `r format(revision$fin)` y `r revision$obs_por_familia` meses por familia. No hay huecos, duplicados, faltantes ni ventas en cero o negativas, así que no hubo nada que imputar.
+
+Separamos desde el principio los 47 meses de entrenamiento (enero de 2021 a noviembre de 2024) de los 12 de prueba (diciembre de 2024 a noviembre de 2025, la franja gris). Todo lo que se decide en esta sección (outliers, transformaciones, proporciones y, más adelante, la elección de modelos) se calcula solo con el entrenamiento. La prueba se usa únicamente para evaluar.
+
+La gráfica muestra las 12 series de la jerarquía, ordenadas por nivel: en la primera fila el total y las tres categorías (líneas gruesas) y abajo las ocho familias, una fila de Abarrotes y otra de Mostrador y Preparados. Así cubre también la vista por nivel. El total está dominado por Mostrador (sobre todo Carnes frías), Preparados hereda los picos de diciembre de Charolas y Abarrotes es la categoría más estable. Las series agregadas son más suaves que sus familias, porque al sumar se compensan parte de los movimientos de cada una.
+
+Por familia: Bocatas arranca casi desde cero (`r pesos(bocatas$total[1])` en enero de 2021, frente a más de `r pesos(50000)` en los meses recientes); es la familia de crecimiento comercial más claro. Carnes frías también crece mucho (`r fmt(100 * crec$crec[crec$familia == "Carnes frías"], 0)`% entre enero-noviembre de 2021 y enero-noviembre de 2024, los mismos 11 meses en ambos años). Charolas tiene picos enormes en diciembre (su máximo es `r pesos(max(charolas$total))`) y otro en junio. Despensa, Snacks y dulces y Bebidas son más estables; Bebidas es la familia más chica y la más ruidosa. Casi todas suben en diciembre.
+
+Outliers: aplicamos la regla de 3 rangos intercuartílicos al residuo de una STL robusta sobre el logaritmo (para comparar familias de escalas muy distintas). Los puntos amarillos son los `r nrow(outliers_stl)` meses marcados. Se concentran en los primeros meses de Bocatas y de Carnes frías (el arranque), en Bebidas, que es la familia más ruidosa, y en meses sueltos de venta alta o baja, como diciembre de 2023 en Quesos. Son ventas reales, no errores de captura: corregirlos borraría el crecimiento comercial y los picos estacionales que justamente queremos pronosticar. Por eso no recortamos la historia ni reemplazamos ningún valor.
+
+Transformaciones: la lambda de Guerrero en el entrenamiento va de `r fmt(min(lambdas$lambda_guerrero))` (`r lambdas$familia[1]`) a `r fmt(max(lambdas$lambda_guerrero))` (`r lambdas$familia[nrow(lambdas)]`), y casi todas están cerca de cero. Eso apunta al logaritmo, que además es válido porque todas las ventas son estrictamente positivas (no hubo que sumar constantes). Por eso incluimos un ETS sobre el log como candidato. El log tiene un costo en Bocatas: como arranca casi en cero, en escala log su arranque se ve como un crecimiento explosivo. Más adelante la validación cruzada decide si conviene; el log asegura pronósticos base positivos, pero no la positividad después de MinT, así que la comprobamos al reconciliar.
+:::
+
+# Estructura
+
+```{r}
+#| label: estructura
+#| include: false
+ventas_jer <- ventas_familia_train |>
+  aggregate_key(categoria / familia, total = sum(total))
+
+ventas_train <- ventas_jer |> filter(mes <= fin_train)
+
+claves <- ventas_jer |> distinct(categoria, familia) |> etiquetar()
+conteo_niveles <- claves |> count(nivel)
+verif <- list(
+  series = nrow(claves),
+  total = sum(claves$nivel == "Total"),
+  categorias = sum(claves$nivel == "Categoría"),
+  familias = sum(claves$nivel == "Familia"),
+  filas_jer = nrow(ventas_jer),
+  filas_train = nrow(ventas_train),
+  meses_train = ventas_train |> as_tibble() |> count(categoria, familia) |> pull(n) |> unique()
+)
+stopifnot(
+  verif$series == 12, verif$total == 1, verif$categorias == 3, verif$familias == 8,
+  verif$filas_jer == 708, verif$filas_train == 564, identical(verif$meses_train, 47L)
+)
+
+# La agregación debe ser exacta: categorías = suma de familias, total = suma de categorías
+dif_agregacion <- ventas_jer |>
+  etiquetar() |>
+  as_tibble() |>
+  summarise(s = sum(total), .by = c(mes, nivel)) |>
+  pivot_wider(names_from = nivel, values_from = s) |>
+  summarise(d1 = max(abs(Total - Categoría)), d2 = max(abs(Total - Familia)))
+```
+
+```{r}
+#| label: arbol-jerarquia
+#| fig-height: 4.7
+# Participación de cada nodo en las ventas del entrenamiento (ene-2021 a nov-2024)
+participacion <- ventas_train |>
+  etiquetar() |>
+  as_tibble() |>
+  summarise(ventas = sum(total), .by = c(nivel, serie, categoria)) |>
+  mutate(prop = ventas / ventas[nivel == "Total"],
+         categoria = if_else(nivel == "Total", "Total", as.character(categoria)))
+stopifnot(
+  abs(sum(participacion$prop[participacion$nivel == "Categoría"]) - 1) < 1e-12,
+  abs(sum(participacion$prop[participacion$nivel == "Familia"]) - 1) < 1e-12
+)
+
+# Coordenadas del árbol: familias de 1 a 8 agrupadas por categoría; cada padre
+# queda centrado sobre sus hijos
+nodos <- participacion |>
+  mutate(serie = factor(serie, levels = orden_series), y = 3 - as.integer(nivel) + 1) |>
+  arrange(nivel, serie)
+fam_x <- nodos |> filter(nivel == "Familia") |> mutate(x = row_number())
+cat_x <- fam_x |> summarise(x = mean(x), .by = categoria)
+nodos <- nodos |>
+  left_join(bind_rows(fam_x |> select(serie, x_f = x),
+                      cat_x |> transmute(serie = factor(categoria, levels = orden_series), x_c = x)),
+            by = "serie") |>
+  mutate(x = coalesce(x_f, x_c, mean(fam_x$x)),
+         etiqueta = paste0(str_replace(serie, " y ", "\ny "), "\n", fmt(100 * prop, 1), "%"))
+aristas <- bind_rows(
+  cat_x |> transmute(xend = x, yend = 2, x = mean(fam_x$x), y = 3),
+  fam_x |> left_join(cat_x |> rename(x_c = x), by = "categoria") |>
+    transmute(xend = x, yend = 1, x = x_c, y = 2)
+)
+
+ggplot(nodos, aes(x = x, y = y)) +
+  geom_segment(data = aristas, aes(xend = xend, yend = yend), color = "grey60", linewidth = 0.8) +
+  geom_label(aes(label = etiqueta, fill = categoria), size = 4.6, lineheight = 0.9,
+             label.padding = unit(0.35, "lines"), color = col_fondo, fontface = "bold") +
+  annotate("text", x = -0.8, y = 3:1, hjust = 0, size = 4.4, color = "grey75",
+           label = c("Total (1)", "Categorías (3)", "Familias (8)\nnivel inferior")) +
+  scale_fill_manual(values = c(Total = col_total, col_cat), guide = "none") +
+  scale_x_continuous(limits = c(-0.8, 8.5)) +
+  scale_y_continuous(limits = c(0.55, 3.35)) +
+  labs(caption = "Porcentaje: participación en las ventas de ene-2021 a nov-2024 (entrenamiento). Cada nodo es la suma de sus hijos.") +
+  theme_void(base_size = 15) +
+  theme(plot.background = element_rect(fill = col_fondo, color = NA),
+        plot.caption = element_text(color = "grey70", size = 11))
+```
+
+[`aggregate_key(categoria / familia)`: **`r verif$series` series** (`r verif$total` total, `r verif$categorias` categorías, `r verif$familias` familias) · `r verif$filas_jer` filas · entrenamiento: `r verif$filas_train` filas, `r verif$meses_train` meses por serie.]{.verif}
+
+::: {.notes}
+Construimos la jerarquía con `aggregate_key(categoria / familia, total = sum(total))`. La barra indica que familia está anidada en categoría. Verificamos `r verif$series` series (`r verif$total` total, `r verif$categorias` categorías y `r verif$familias` familias), `r verif$filas_jer` filas en la jerarquía completa y `r verif$filas_train` filas en el entrenamiento, con `r verif$meses_train` meses por serie. Clasificamos el nivel con `is_aggregated()` sobre las claves agregadas, sin buscar el texto "aggregated".
+
+También comprobamos que la agregación es exacta: la diferencia máxima entre el total y la suma de categorías es de `r signif(dif_agregacion$d1, 3)` pesos y entre el total y la suma de familias, de `r signif(dif_agregacion$d2, 3)` pesos.
+
+Cómo leer el árbol. El nivel inferior son las 8 familias: son las únicas series que no se pueden partir más, y todas las demás se obtienen sumándolas. Cada categoría es la suma de sus familias y el total es la suma de las tres categorías (o de las ocho familias). Los porcentajes son la participación de cada nodo en las ventas del entrenamiento (enero de 2021 a noviembre de 2024): Mostrador pesa `r fmt(100 * participacion$prop[participacion$serie == "Mostrador"], 1)`%, casi todo por Carnes frías (`r fmt(100 * participacion$prop[participacion$serie == "Carnes frías"], 1)`% del total, la familia más grande), y Bebidas es la más chica (`r fmt(100 * participacion$prop[participacion$serie == "Bebidas"], 1)`%). Usamos solo el entrenamiento para no filtrar información de la prueba; la diapositiva siguiente muestra que estas participaciones cambian con el tiempo.
+
+En forma de matriz, si b es el vector de las 8 familias en un mes, el vector de las 12 series es y = S · b, con una matriz de sumas S de 12 × 8: una fila de unos para el total, tres filas que marcan las familias de cada categoría y una matriz identidad de 8 × 8 para las familias. Un pronóstico es coherente cuando cumple esa misma relación: las familias suman exactamente su categoría y las categorías suman el total, mes por mes. Si pronosticamos las 12 series por separado, eso casi nunca pasa; reconciliar es corregir los pronósticos para que vuelvan a cumplirla: el pronóstico reconciliado es S · G · (pronósticos base), donde G convierte los 12 pronósticos base en 8 de familias y S los vuelve a sumar.
+
+La jerarquía es estrictamente jerárquica (no agrupada): cada familia pertenece a una sola categoría y no hay cruces entre clasificaciones. Por eso hay un solo camino de cada familia al total y funcionan todos los métodos del curso. Bottom-up usa solo las familias y las suma hacia arriba. Top-down pronostica el total y lo reparte hacia abajo con proporciones. Middle-out parte del nivel medio (las categorías): suma hacia arriba y reparte hacia abajo. MinT (`min_trace()`) usa los pronósticos de los tres niveles y elige la matriz G que minimiza la varianza del error reconciliado. Top-down y middle-out necesitan justamente ese árbol único para saber a quién repartir; con una estructura agrupada no tendrían una sola ruta.
+:::
+
+## Las proporciones no son estables
+
+```{r}
+#| label: proporciones
+#| include: false
+proporciones <- ventas_familia_train |>
+  as_tibble() |>
+  mutate(
+    periodo = if_else(mes >= inicio_test, "Prueba", "Entrenamiento"),
+    anio_lbl = if_else(periodo == "Prueba", "Prueba*", as.character(year(mes)))
+  ) |>
+  summarise(ventas = sum(total), meses = n(), .by = c(anio_lbl, periodo, categoria, familia)) |>
+  mutate(prop = ventas / sum(ventas), .by = anio_lbl) |>
+  mutate(familia = factor(familia, levels = orden_series[5:12]))
+prop_ext <- proporciones |>
+  filter(anio_lbl %in% c("2021", "2024", "Prueba*")) |>
+  mutate(anio_lbl = recode(anio_lbl, "Prueba*" = "prueba")) |>
+  select(familia, anio_lbl, prop) |>
+  pivot_wider(names_from = anio_lbl, values_from = prop, names_prefix = "p")
+```
+
+```{r}
+#| label: graf-proporciones
+#| fig-height: 5.8
+proporciones |>
+  ggplot(aes(x = anio_lbl, y = prop, group = familia, color = categoria)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(aes(shape = periodo), size = 2.3) +
+  scale_shape_manual(values = c(Entrenamiento = 16, Prueba = 1)) +
+  facet_wrap(vars(familia), ncol = 4) +
+  scale_color_manual(values = col_cat) +
+  scale_x_discrete(labels = c("2021" = "21", "2022" = "22", "2023" = "23", "2024" = "24", "Prueba*" = "P*")) +
+  scale_y_continuous(labels = scales::label_percent(accuracy = 1)) +
+  labs(x = NULL, y = "Participación en las ventas", color = "Categoría", shape = NULL,
+       caption = "21 a 24: años del entrenamiento (2024 llega hasta noviembre).\nP* (punto hueco): prueba, dic-2024 a nov-2025; solo como contraste, no se usa para decidir.") +
+  theme(legend.position = "top")
+```
+
+::: {.notes}
+Cada punto es la participación de la familia en las ventas del periodo. Con solo el entrenamiento (2024 llega hasta noviembre), Bocatas pasa de `r fmt(100 * prop_ext$p2021[prop_ext$familia == "Bocatas"], 1)`% en 2021 a `r fmt(100 * prop_ext$p2024[prop_ext$familia == "Bocatas"], 1)`% en 2024 y Charolas de `r fmt(100 * prop_ext$p2021[prop_ext$familia == "Charolas"], 1)`% a `r fmt(100 * prop_ext$p2024[prop_ext$familia == "Charolas"], 1)`%, mientras que las familias de Abarrotes pierden peso: Snacks y dulces baja de `r fmt(100 * prop_ext$p2021[prop_ext$familia == "Snacks y dulces"], 1)`% a `r fmt(100 * prop_ext$p2024[prop_ext$familia == "Snacks y dulces"], 1)`% y Despensa de `r fmt(100 * prop_ext$p2021[prop_ext$familia == "Despensa"], 1)`% a `r fmt(100 * prop_ext$p2024[prop_ext$familia == "Despensa"], 1)`%. Carnes frías se mantiene alrededor de `r fmt(100 * prop_ext$p2024[prop_ext$familia == "Carnes frías"], 1)`%. Esa es la evidencia que usamos para decidir. El punto hueco es la prueba (diciembre de 2024 a noviembre de 2025) y solo lo mostramos como contraste: Bocatas sigue arriba (`r fmt(100 * prop_ext$pprueba[prop_ext$familia == "Bocatas"], 1)`%) y Carnes frías da un salto a `r fmt(100 * prop_ext$pprueba[prop_ext$familia == "Carnes frías"], 1)`%, un cambio que ninguna proporción histórica habría anticipado.
+
+Esto es el argumento central contra `top_down()` con proporciones históricas (`average_proportions` o `proportion_averages`): reparte el total con el promedio del pasado, así que le daría a Bocatas y a Charolas una porción menor de la que hoy les corresponde y les cargaría de más a las familias de Abarrotes, que se están encogiendo. Además, no puede anticipar cambios bruscos como el salto de Carnes frías en la prueba. `top_down(method = "forecast_proportions")` es distinto: reparte con las proporciones de los pronósticos base de cada familia, así que sí puede seguir esos cambios. Por eso comparamos los dos. `middle_out(split = 1)` pronostica las categorías y reparte hacia las familias de la misma forma que el top-down con proporciones de pronóstico, pero desde el nivel medio.
+
+Las proporciones que usan los métodos de reconciliación se calculan con los modelos o los datos del entrenamiento, nunca con la prueba.
+:::
+
+# Modelos base
+
+```{r}
+#| label: cv-base
+# Validación cruzada solo dentro del entrenamiento: 6 orígenes (30 a 35 meses),
+# horizonte 12; el último pronóstico termina en nov-2024
+escala_mase <- ventas_train |>
+  as_tibble() |>
+  arrange(mes) |>
+  summarise(escala = mean(abs(diff(total, lag = 12))), n_dif = n() - 12,
+            .by = c(categoria, familia))
+stopifnot(all(escala_mase$n_dif == 35), all(escala_mase$escala > 0))
+
+mase_manual <- function(fc, reales) {
+  fc |>
+    as_tibble() |>
+    select(any_of(".id"), .model, categoria, familia, mes, .mean) |>
+    inner_join(reales |> as_tibble() |> select(categoria, familia, mes, y = total),
+               by = c("categoria", "familia", "mes")) |>
+    summarise(mae = mean(abs(y - .mean)), n = n(), .by = c(.model, categoria, familia)) |>
+    left_join(escala_mase, by = c("categoria", "familia")) |>
+    mutate(MASE = mae / escala)
+}
+metrica_concurso <- function(acc, ...) {
+  res <- acc |>
+    filter(!is_aggregated(categoria)) |>
+    summarise(n_series = n(), finitos = sum(is.finite(MASE)), MASE_concurso = mean(MASE), ...)
+  stopifnot(all(res$n_series == 11), all(res$finitos == 11))
+  res
+}
+por_nivel <- function(acc, ...) {
+  acc |>
+    etiquetar() |>
+    summarise(MASE = mean(MASE), .by = c(nivel, ...)) |>
+    pivot_wider(names_from = nivel, values_from = MASE)
+}
+
+ventas_cv <- ventas_train |>
+  stretch_tsibble(.init = 30, .step = 1) |>
+  filter(.id <= 6)
+
+fit_cv <- ventas_cv |>
+  model(
+    snaive = SNAIVE(total),
+    ets = ETS(total),
+    arima = ARIMA(total),
+    lets = ETS(log(total))
+  ) |>
+  mutate(combo = (ets + arima) / 2)
+
+err_cv_base <- fit_cv |>
+  forecast(h = 12) |>
+  mase_manual(ventas_train)
+
+cv_base <- err_cv_base |>
+  metrica_concurso(.by = .model) |>
+  left_join(por_nivel(err_cv_base, .model), by = ".model") |>
+  arrange(MASE_concurso)
+```
+
+```{r}
+#| label: ajuste-train
+fit_train <- ventas_train |>
+  model(
+    snaive = SNAIVE(total),
+    ets = ETS(total),
+    arima = ARIMA(total),
+    lets = ETS(log(total))
+  ) |>
+  mutate(combo = (ets + arima) / 2)
+
+# Ningún ajuste falló (sin modelos nulos) y cada columna es de la clase pedida
+stopifnot(
+  !any(map_lgl(fit_train$ets, is_null_model)),
+  !any(map_lgl(fit_train$arima, is_null_model)),
+  !any(map_lgl(fit_train$lets, is_null_model)),
+  all(map_lgl(fit_train$arima, \(m) inherits(m$fit, "ARIMA"))),
+  all(map_lgl(fit_train$ets, \(m) inherits(m$fit, "ETS")))
+)
+
+# Estrategia "mixta": en cada serie, el candidato con menor MASE en la validación
+# cruzada (sin mirar la prueba)
+seleccion_cv <- err_cv_base |>
+  filter(.model %in% c("ets", "arima", "lets", "combo")) |>
+  slice_min(MASE, n = 1, by = c(categoria, familia), with_ties = FALSE) |>
+  select(categoria, familia, elegido = .model)
+
+# Técnica (b): filtrar cada clave, renombrar a `base` y unir con bind_rows()
+mixta_b <- seq_len(nrow(seleccion_cv)) |>
+  map(\(i) fit_train |>
+        filter(categoria == seleccion_cv$categoria[i], familia == seleccion_cv$familia[i]) |>
+        select(categoria, familia, base = all_of(seleccion_cv$elegido[i]))) |>
+  bind_rows()
+
+# Técnica (a): mutate() con case_when() sobre la columna elegida
+mixta_a <- fit_train |>
+  left_join(seleccion_cv, by = c("categoria", "familia")) |>
+  mutate(base = case_when(
+    elegido == "ets" ~ ets,
+    elegido == "arima" ~ arima,
+    elegido == "lets" ~ lets,
+    .default = combo
+  )) |>
+  select(categoria, familia, base)
+
+fc_mixta_a <- mixta_a |> forecast(h = 12) |> as_tibble() |> arrange(categoria, familia, mes)
+fc_mixta_b <- mixta_b |> forecast(h = 12) |> as_tibble() |> arrange(categoria, familia, mes)
+check_mixta <- list(
+  claves_a = nrow(distinct(as_tibble(mixta_a), categoria, familia)),
+  claves_b = nrow(distinct(as_tibble(mixta_b), categoria, familia)),
+  es_mable = inherits(mixta_b, "mdl_df") && inherits(mixta_a, "mdl_df"),
+  columnas = identical(mable_vars(mixta_b), "base"),
+  iguales = isTRUE(all.equal(fc_mixta_a$.mean, fc_mixta_b$.mean))
+)
+stopifnot(check_mixta$claves_a == 12, check_mixta$claves_b == 12,
+          check_mixta$es_mable, check_mixta$columnas, check_mixta$iguales)
+
+conteo_mixta <- seleccion_cv |> count(elegido) |>
+  mutate(txt = paste0(nombres_estrategia[elegido], " (", n, ")"))
+```
+
+```{r}
+#| label: tabla-cv-base
+cv_base |>
+  transmute(
+    `Estrategia base` = nombres_estrategia[.model],
+    `MASE concurso (CV)` = MASE_concurso,
+    `Categorías` = Categoría,
+    Familias = Familia,
+    Total
+  ) |>
+  kable(digits = 3, align = "lrrrr",
+        caption = "Validación cruzada en el entrenamiento: 6 orígenes, h = 12, modelos sin reconciliar")
+```
+
+[Candidatos: SNAIVE (referencia), ETS y ARIMA automáticos (AICc dentro de cada clase), ETS en log y la combinación (ETS + ARIMA) / 2.]{.nota-chica}
+
+::: {.notes}
+Candidatos y por qué. Empezamos con SNAIVE, que es la referencia (el benchmark lo usa), ETS y ARIMA. ETS y ARIMA se eligen solos dentro de su clase con el AICc: el AICc compara bien modelos de la misma familia ajustados a la misma respuesta y la misma muestra, pero no sirve para comparar un ETS contra un ARIMA ni modelos con transformaciones distintas. Agregamos solo dos ampliaciones: ETS sobre el logaritmo, porque la lambda de Guerrero sale cerca de cero en casi todas las series, y la combinación equiponderada (ETS + ARIMA) / 2, porque promediar dos modelos distintos suele bajar el error cuando ninguno domina. En una exploración preliminar, también solo con el entrenamiento, revisamos STL + ETS, TSLM con tendencia y estacionalidad y ARIMA en log; no mejoraban de forma consistente, así que dejamos el conjunto acotado para cuidar el tiempo de render. Prophet, NNETAR, bagging y VAR no se justifican con 59 meses (menos de cinco ciclos estacionales); VAR, además, no produce modelos base por serie para reconciliar. NNETAR sí lo probamos en una exploración aparte con esta misma validación cruzada y la semilla 67: `NNETAR(total)` sacó un MASE concurso de 2.58 (más del doble que el SNAIVE) porque en varias series elige redes de unos 80 pesos para unas 35 observaciones útiles y casi memoriza el entrenamiento; además alargaba el render de 2 a casi 7 minutos, así que no lo incluimos.
+
+Cómo elegimos entre clases sin mirar la prueba: validación cruzada con `stretch_tsibble(.init = 30, .step = 1)` dentro del entrenamiento, con 6 orígenes (30 a 35 meses de historia) y horizonte de 12 meses, el mismo del concurso. El último pronóstico termina en noviembre de 2024, así que la prueba nunca entra. El MASE usa como escala el error del SNAIVE dentro del entrenamiento (35 diferencias estacionales por serie), el mismo denominador del concurso.
+
+Resultado: ARIMA es la mejor estrategia homogénea en la validación cruzada (MASE concurso `r fmt(cv_base$MASE_concurso[cv_base$.model == "arima"], 3)`), seguida de la combinación (`r fmt(cv_base$MASE_concurso[cv_base$.model == "combo"], 3)`). El ETS en log queda al final (`r fmt(cv_base$MASE_concurso[cv_base$.model == "lets"], 3)`), incluso peor que el SNAIVE (`r fmt(cv_base$MASE_concurso[cv_base$.model == "snaive"], 3)`): el arranque de Bocatas desde casi cero le pesa mucho en escala log.
+
+También armamos una estrategia "mixta" que, en cada serie, usa el candidato con menor MASE en la validación cruzada: `r paste(conteo_mixta$txt, collapse = ", ")`. Para armar un mable heterogéneo probamos las dos técnicas: (a) `mutate()` con `case_when()` sobre la columna elegida y (b) filtrar cada clave, renombrar la columna a `base` y unir con `bind_rows()`. Las dos funcionan: dan 12 claves únicas, una sola columna `base`, y sus pronósticos son idénticos (`all.equal` = `r check_mixta$iguales`). Usamos la (b). La mixta sirve como control: si elegir serie por serie fuera mejor, se notaría en la prueba.
+:::
+
+## Especificación estimada por serie {.smaller}
+
+```{r}
+#| label: especificacion
+orden_arma <- tidy(fit_train |> select(arima)) |>
+  summarise(dof = sum(term != "constant"),
+            .by = c(categoria, familia))
+
+ljung <- fit_train |>
+  select(arima) |>
+  augment() |>
+  as_tibble() |>
+  left_join(orden_arma, by = c("categoria", "familia")) |>
+  summarise(lb_p = ljung_box(.innov, lag = 24, dof = first(dof))[["lb_pvalue"]],
+            .by = c(categoria, familia))
+
+aicc_arima <- fit_train |> select(arima) |> glance() |> select(categoria, familia, AICc)
+
+nsd <- ventas_train |> features(total, unitroot_nsdiffs)
+
+tabla_spec <- fit_train |>
+  as_tibble() |>
+  transmute(
+    categoria, familia,
+    arima_47 = map_chr(arima, model_sum),
+    ets_47 = map_chr(ets, model_sum),
+    lets_47 = map_chr(lets, model_sum)
+  ) |>
+  left_join(aicc_arima, by = c("categoria", "familia")) |>
+  left_join(ljung, by = c("categoria", "familia")) |>
+  left_join(seleccion_cv, by = c("categoria", "familia")) |>
+  etiquetar() |>
+  arrange(serie) |>
+  mutate(D = coalesce(as.integer(str_match(arima_47, "\\)\\(\\d,(\\d),\\d\\)")[, 2]), 0L))
+n_D1 <- sum(tabla_spec$D == 1)
+nsd_cmp <- tabla_spec |>
+  left_join(nsd, by = c("categoria", "familia")) |>
+  mutate(coincide = D == nsdiffs)
+
+tabla_spec |>
+  transmute(
+    Nivel = nivel, Serie = serie,
+    `Transf.` = "ninguna",
+    `ARIMA(total) → estimado` = arima_47,
+    AICc = round(AICc, 1),
+    `Ljung-Box p` = round(lb_p, 3),
+    `ETS(total)` = ets_47,
+    `ETS(log(total))` = lets_47,
+    `Mixta (CV)` = nombres_estrategia[elegido]
+  ) |>
+  kable(align = "llllrrlll")
+```
+
+::: {.notes}
+La tabla muestra, para las 12 series y con los 47 meses de entrenamiento, lo que se pidió y lo que se estimó. La estrategia principal es `ARIMA(total)` en las 12 series, sin transformación: la búsqueda automática elige por AICc el orden de cada serie, y el resultado sí cambia por nivel. Con eso cubrimos especificaciones distintas por serie sin escogerlas a mano.
+
+Verificamos que lo estimado corresponde a lo especificado: ningún modelo quedó nulo, todas las columnas ARIMA son de clase ARIMA y las ETS de clase ETS, y leímos las especificaciones con `model_sum()` y `glance()`. `r n_D1` de 12 series quedan con diferencia estacional (D = 1); `unitroot_nsdiffs` en el entrenamiento sugiere D = 1 en `r sum(nsd$nsdiffs == 1)` de 12 y la elección del ARIMA coincide con esa prueba en `r sum(nsd_cmp$coincide)` series. Las de crecimiento claro (Panadería, Carnes frías, Quesos, Charolas y las categorías Mostrador y Preparados) incluyen deriva (drift), es decir, tendencia lineal en el nivel desestacionalizado. Bebidas queda como ARIMA(0,1,1) sin estacionalidad, que es básicamente un suavizamiento exponencial simple: su patrón estacional es muy débil. Bocatas usa una estacionalidad AR/MA sin diferencia estacional, en línea con `unitroot_nsdiffs`, que no la pide para esa serie. Los AICc solo se comparan dentro de cada serie y clase: entre series cambian la respuesta y el número de observaciones efectivas.
+
+Residuos: aplicamos Ljung-Box a los residuos de innovación con 24 rezagos (dos años) y los grados de libertad iguales al número de parámetros ARMA de cada serie. En `r sum(tabla_spec$lb_p >= 0.05)` de 12 series no se rechaza ruido blanco al 5%. Las excepciones son `r paste(tabla_spec$serie[tabla_spec$lb_p < 0.05], collapse = " y ")`: los picos de junio y diciembre de Charolas cambian de tamaño cada año y dejan autocorrelación que un modelo tan parsimonioso no captura. Con 47 meses no esperamos residuos perfectos. Lo aceptamos porque agregar parámetros para ese patrón sería sobreajustar. La reconciliación no elimina esa autocorrelación: los modelos base y sus residuos no cambian. MinT usa la matriz de covarianza de estos errores, junto con la estructura de la jerarquía, para decidir cuánto ajustar cada pronóstico; lo que cambia son los pronósticos, y con ellos sus errores, no el ajuste de cada serie. La diapositiva siguiente muestra los residuos de las 8 familias.
+
+Las columnas de ETS, ETS en log y Mixta muestran las otras estrategias que comparamos.
+:::
+
+## Residuos de las 8 familias
+
+```{r}
+#| label: graf-residuos
+#| fig-height: 6.1
+# Residuos de innovación del ARIMA de 47 meses; el p-valor de Ljung-Box es el de
+# la tabla anterior (24 rezagos, gl = parámetros ARMA, con los 47 residuos)
+inicio_res <- yearmonth("2022 Jan")
+res_fam <- fit_train |>
+  select(arima) |>
+  augment() |>
+  as_tibble() |>
+  filter(!is_aggregated(familia)) |>
+  etiquetar() |>
+  left_join(tabla_spec |> select(serie, lb_p), by = "serie")
+
+# En 2021 los residuos de las familias con diferencia estacional son casi cero
+sd_2021 <- res_fam |>
+  summarise(sd_2021 = sd(.innov[mes < inicio_res]), sd_resto = sd(.innov[mes >= inicio_res]),
+            .by = serie)
+fam_casi_cero <- sd_2021 |> filter(sd_2021 < 0.01 * sd_resto) |> pull(serie)
+
+etiquetas_res <- res_fam |>
+  distinct(serie, lb_p) |>
+  arrange(serie) |>
+  mutate(lbl = paste0(serie, "
+Ljung-Box p = ", formatC(lb_p, format = "f", digits = 3)))
+
+res_graf <- res_fam |>
+  filter(mes >= inicio_res) |>
+  mutate(
+    faceta = factor(serie, levels = etiquetas_res$serie, labels = etiquetas_res$lbl),
+    mes_tipo = case_when(
+      month(mes) == 12 ~ "Diciembre",
+      month(mes) == 6 ~ "Junio",
+      .default = "Otro mes"
+    )
+  )
+bandas_res <- res_graf |> summarise(banda = 2 * sd(.innov) / 1000, .by = faceta)
+
+res_graf |>
+  ggplot(aes(x = as.Date(mes), y = .innov / 1000)) +
+  geom_hline(yintercept = 0, color = "grey55") +
+  geom_hline(data = bandas_res, aes(yintercept = banda), linetype = "dashed", color = "grey50") +
+  geom_hline(data = bandas_res, aes(yintercept = -banda), linetype = "dashed", color = "grey50") +
+  geom_line(color = "grey50", linewidth = 0.6) +
+  geom_point(aes(color = mes_tipo, size = mes_tipo)) +
+  facet_wrap(vars(faceta), scales = "free_y", ncol = 4) +
+  scale_color_manual(values = col_mes) +
+  scale_size_manual(values = c(Diciembre = 3, Junio = 2.6, `Otro mes` = 1.1), guide = "none") +
+  scale_x_date(breaks = as.Date(c("2022-01-01", "2023-01-01", "2024-01-01")), date_labels = "%Y",
+               expand = expansion(mult = c(0.03, 0.03))) +
+  labs(x = NULL, y = "Residuo (miles de pesos)", color = NULL,
+       caption = paste0("ARIMA ajustado con ene-2021 a nov-2024. Se muestra desde ene-2022: en 2021 los residuos de las
+",
+                        "familias con diferencia estacional son casi cero. Ljung-Box con los 47 residuos. Punteado: ±2 desv. est.")) +
+  theme(legend.position = "top", strip.text = element_text(face = "bold", size = 12, lineheight = 0.9),
+        axis.text = element_text(size = 10))
+```
+
+::: {.notes}
+Son los residuos de innovación del ARIMA de cada familia ajustado con los 47 meses del entrenamiento (el mismo modelo de la tabla anterior), en miles de pesos y con escala libre en cada panel. Mostramos desde enero de 2022: en `r length(fam_casi_cero)` de las 8 familias (`r paste(fam_casi_cero, collapse = ", ")`) el modelo diferencia estacionalmente y sus primeros 12 residuos son casi cero, así que solo ocupaban espacio. Bebidas y Bocatas no tienen diferencia estacional y sí tienen residuos en 2021 (el arranque de Bocatas); la prueba de Ljung-Box de cada familia usa los 47 residuos, con 24 rezagos y tantos grados de libertad como parámetros ARMA.
+
+Qué se ve: en las 8 familias los residuos oscilan alrededor de cero, sin tendencia, y casi todos quedan dentro de ±2 desviaciones estándar. Ljung-Box no rechaza ruido blanco al 5% en `r sum(etiquetas_res$lb_p >= 0.05)` de las 8 familias. Lo que sí se nota es que los diciembres (en naranja) tienden a quedar arriba de cero, sobre todo en Carnes frías, Quesos y Bocatas: el pico de diciembre crece junto con el nivel de la serie, y estos ajustes (en escala original, con pocos parámetros) no capturan por completo esa amplitud cambiante, así que se quedan cortos. En el entrenamiento solo hay dos diciembres con residuo visible (2022 y 2023), así que es un patrón que anotamos, no algo que se pueda modelar con seguridad.
+
+Charolas es la que más se sale (p = `r fmt(tabla_spec$lb_p[tabla_spec$serie == "Charolas"], 3)`). Sus picos de diciembre y junio cambian de tamaño cada año (el diciembre de 2022 quedó por debajo de lo esperado y el junio y el diciembre de 2023, muy por arriba), y un ARIMA con una sola diferencia estacional supone un patrón estacional que se repite casi igual. Cuando el pico de un año es mucho mayor o menor que el del anterior, el error se queda en el residuo y deja la autocorrelación que detecta Ljung-Box. La otra serie que rechaza ruido blanco es la categoría Preparados (p = `r fmt(tabla_spec$lb_p[tabla_spec$serie == "Preparados"], 3)`), que no aparece en esta gráfica porque no es una familia, pero hereda el problema: es la suma de Charolas y Bocatas, y Charolas domina sus picos.
+
+Con 47 meses (menos de cuatro ciclos estacionales) no perseguimos residuos perfectos. Agregar parámetros para modelar el tamaño cambiante de esos picos sería sobreajustar unos pocos diciembres. Lo dejamos así y lo tomamos en cuenta en la evaluación, donde Charolas es una de las familias con más error en el pico de diciembre.
+:::
+
+# Reconciliación
+
+```{r}
+#| label: cv-reconciliacion
+reconciliar_cv <- function(mb) {
+  mb |>
+    reconcile(
+      bu = bottom_up(base),
+      ols = min_trace(base, method = "ols"),
+      wls_s = min_trace(base, method = "wls_struct"),
+      wls_v = min_trace(base, method = "wls_var"),
+      shr = min_trace(base, method = "mint_shrink")
+    )
+}
+
+err_cv_rec <- c("ets", "arima", "lets", "combo") |>
+  map(\(e) fit_cv |>
+        select(.id, categoria, familia, base = all_of(e)) |>
+        reconciliar_cv() |>
+        forecast(h = 12) |>
+        mase_manual(ventas_train) |>
+        mutate(estrategia = e)) |>
+  list_rbind()
+
+cv_rec <- err_cv_rec |>
+  metrica_concurso(.by = c(estrategia, .model)) |>
+  rename(metodo = .model)
+
+# Regla de selección fijada antes de ver la prueba: menor MASE concurso en CV
+# entre los enfoques reconciliados que la CV puede evaluar
+ganador_cv <- cv_rec |> filter(metodo != "base") |> slice_min(MASE_concurso, n = 1)
+
+benchmark_cv <- ventas_cv |>
+  model(snaive = SNAIVE(total)) |>
+  reconcile(benchmark = bottom_up(snaive)) |>
+  forecast(h = 12) |>
+  filter(.model == "benchmark") |>
+  mase_manual(ventas_train) |>
+  metrica_concurso()
+```
+
+```{r}
+#| label: tabla-cv-rec
+cv_rec |>
+  mutate(estrategia = nombres_estrategia[estrategia],
+         metodo = factor(nombres_metodo[metodo], levels = nombres_metodo)) |>
+  select(estrategia, metodo, MASE_concurso) |>
+  arrange(metodo) |>
+  pivot_wider(names_from = metodo, values_from = MASE_concurso) |>
+  rename(`Estrategia base` = estrategia) |>
+  kable(digits = 3, caption = paste0(
+    "MASE concurso en validación cruzada (entrenamiento). Benchmark: ",
+    fmt(benchmark_cv$MASE_concurso, 3), ". Top-down y middle-out no se pueden evaluar aquí."))
+```
+
+Mejor en CV: **`r nombres_estrategia[ganador_cv$estrategia]` + `r nombres_metodo[ganador_cv$metodo]`** (`r fmt(ganador_cv$MASE_concurso, 3)`)
+
+::: {.notes}
+Qué hace cada enfoque y qué supone. Bottom-up suma los pronósticos base de las familias; no usa la información de las categorías ni del total, y supone que las familias se pronostican bien por separado. Top-down pronostica el total y lo reparte con proporciones (históricas o de los pronósticos base); supone que esas proporciones representan bien el futuro. Middle-out pronostica las categorías, suma hacia arriba y reparte hacia abajo. MinT (min_trace) combina los pronósticos de todos los niveles para minimizar la varianza del error reconciliado. Se diferencian en la matriz de covarianzas que suponen: OLS asume errores iguales y no correlacionados; WLS estructural pondera por el número de familias que suma cada serie; WLS de varianza pondera por la varianza de los residuos de cada serie; y MinT shrink usa la covarianza completa de los residuos, encogida hacia su diagonal, que con solo 47 meses y 12 series es lo más estable.
+
+Esta tabla es la validación cruzada del entrenamiento (los mismos 6 orígenes) después de reconciliar. Ahí solo se pueden evaluar bottom-up y MinT: top-down y middle-out no funcionan sobre `stretch_tsibble()`, porque la clave `.id` rompe la estructura estrictamente jerárquica que necesitan; por eso no los ejecutamos así. Los evaluamos en la prueba.
+
+La regla de elección quedó fija antes de mirar la prueba: el enfoque reconciliado con menor MASE concurso en la validación cruzada. Gana `r nombres_estrategia[ganador_cv$estrategia]` + `r nombres_metodo[ganador_cv$metodo]` (`r fmt(ganador_cv$MASE_concurso, 3)`, contra `r fmt(benchmark_cv$MASE_concurso, 3)` del benchmark en las mismas ventanas). MinT shrink mejora a los ARIMA sin reconciliar (`r fmt(cv_rec$MASE_concurso[cv_rec$estrategia == "arima" & cv_rec$metodo == "base"], 3)`) y a bottom-up (`r fmt(cv_rec$MASE_concurso[cv_rec$estrategia == "arima" & cv_rec$metodo == "bu"], 3)`): aprovecha que el total y las categorías son series más suaves, que se pronostican mejor que algunas familias, y pasa esa información hacia abajo.
+
+También intentamos `min_trace(method = "mint_cov")` (la covarianza muestral sin encoger) con `tryCatch`, como en clase; el resultado se comenta en la diapositiva de coherencia.
+:::
+
+## Base vs. reconciliado en la prueba
+
+```{r}
+#| label: test-reconciliacion
+reconciliar_test <- function(mb) {
+  mb |>
+    reconcile(
+      bu = bottom_up(base),
+      td_ap = top_down(base, method = "average_proportions"),
+      td_fp = top_down(base, method = "forecast_proportions"),
+      mo = middle_out(base, split = 1),
+      ols = min_trace(base, method = "ols"),
+      wls_s = min_trace(base, method = "wls_struct"),
+      wls_v = min_trace(base, method = "wls_var"),
+      shr = min_trace(base, method = "mint_shrink")
+    )
+}
+
+mables_test <- list(
+  ets = fit_train |> select(categoria, familia, base = ets),
+  arima = fit_train |> select(categoria, familia, base = arima),
+  lets = fit_train |> select(categoria, familia, base = lets),
+  combo = fit_train |> select(categoria, familia, base = combo),
+  mixta = mixta_b
+)
+
+fc_test <- mables_test |>
+  imap(\(mb, e) mb |>
+         reconciliar_test() |>
+         forecast(h = 12) |>
+         mutate(.model = paste(e, .model, sep = "__"))) |>
+  reduce(bind_rows)
+
+fc_benchmark <- ventas_train |>
+  model(snaive = SNAIVE(total)) |>
+  reconcile(benchmark = bottom_up(snaive)) |>
+  forecast(h = 12) |>
+  filter(.model == "benchmark")
+
+# MinT con covarianza muestral completa, con tryCatch como en clase
+mint_cov_res <- tryCatch(
+  fit_train |>
+    select(categoria, familia, base = arima) |>
+    reconcile(cov = min_trace(base, method = "mint_cov")) |>
+    forecast(h = 12) |>
+    filter(.model == "cov"),
+  error = function(e) conditionMessage(e)
+)
+mint_cov_estado <- if (is.character(mint_cov_res)) {
+  paste("falló con el error:", mint_cov_res)
+} else {
+  paste0("en esta versión sí corre (12 series, mínimo .mean = ", pesos(min(mint_cov_res$.mean)),
+         "), pero la covarianza muestral de 12 series con 47 residuos es poco estable, ",
+         "así que nos quedamos con la versión encogida (shrink)")
+}
+```
+
+```{r}
+#| label: graf-base-vs-rec
+#| fig-height: 5
+metodos_graf <- c("arima__base", "arima__bu", "arima__td_fp", "arima__shr")
+prom_test <- fc_test |>
+  filter(.model %in% metodos_graf, is_aggregated(familia)) |>
+  as_tibble() |>
+  etiquetar() |>
+  summarise(prom = mean(.mean), .by = c(serie, .model)) |>
+  left_join(ventas_jer |> filter(mes >= inicio_test) |> etiquetar() |> as_tibble() |>
+              summarise(real = mean(total), .by = serie), by = "serie")
+pt <- function(serie_sel, modelo) {
+  v <- prom_test |> filter(serie == serie_sel, .model == modelo)
+  pesos(v$prom)
+}
+real_prom <- function(serie_sel) pesos(unique(prom_test$real[prom_test$serie == serie_sel]))
+fc_test |>
+  filter(.model %in% metodos_graf, is_aggregated(familia)) |>
+  as_tibble() |>
+  etiquetar() |>
+  mutate(metodo = factor(nombres_metodo[str_remove(.model, "arima__")],
+                         levels = nombres_metodo[c("base", "bu", "td_fp", "shr")])) |>
+  ggplot(aes(x = as.Date(mes), y = .mean / 1000)) +
+  geom_line(data = ventas_jer |> filter(is_aggregated(familia), mes >= yearmonth("2023 Dec")) |>
+              etiquetar() |> as_tibble(),
+            aes(y = total / 1000), color = col_total, linewidth = 0.9) +
+  geom_line(aes(color = metodo), linewidth = 0.8) +
+  geom_vline(xintercept = as.Date(inicio_test) - 15, linetype = "dashed") +
+  facet_wrap(vars(serie), scales = "free_y", ncol = 2) +
+  scale_x_date(date_breaks = "4 months", date_labels = "%b %y") +
+  labs(x = NULL, y = "Miles de pesos", color = "ARIMA +",
+       caption = "Blanco: ventas reales. A la derecha de la línea punteada, pronósticos de la prueba.") +
+  theme(legend.position = "top")
+```
+
+::: {.notes}
+Aquí se ve qué le hace cada reconciliación a los ARIMA base en el total y las categorías durante la prueba. En el total, el pronóstico sin reconciliar y el top-down coinciden, porque top-down respeta el pronóstico del total y solo lo reparte. Bottom-up, en cambio, reemplaza el total por la suma de las familias, y MinT shrink combina ambos. En promedio mensual durante la prueba, el total real fue `r real_prom("Total")`; el ARIMA sin reconciliar pronosticó `r pt("Total", "arima__base")`, bottom-up `r pt("Total", "arima__bu")` y MinT shrink `r pt("Total", "arima__shr")`. Las diferencias entre métodos son pequeñas frente al error de nivel que comparten.
+
+En Mostrador (real `r real_prom("Mostrador")` al mes, MinT shrink `r pt("Mostrador", "arima__shr")`) ningún enfoque anticipa la aceleración de Carnes frías en 2025; es el error más grande de la prueba y ninguna reconciliación lo elimina. En Preparados, el pico de diciembre de Charolas domina el error de todos los métodos. En Abarrotes los cuatro enfoques quedan muy parecidos.
+
+La prueba se pronostica con modelos ajustados solo hasta noviembre de 2024 y con proporciones y covarianzas obtenidas de esos mismos ajustes.
+:::
+
+## Coherencia de los pronósticos
+
+```{r}
+#| label: coherencia
+coherencia <- function(fc) {
+  tb <- fc |>
+    as_tibble() |>
+    transmute(.model, mes,
+              agg_cat = is_aggregated(categoria), agg_fam = is_aggregated(familia),
+              categoria = as.character(categoria), y = .mean)
+  d1 <- tb |>
+    filter(!agg_fam) |>
+    summarise(s = sum(y), .by = c(.model, mes, categoria)) |>
+    inner_join(tb |> filter(!agg_cat, agg_fam) |> select(.model, mes, categoria, y),
+               by = c(".model", "mes", "categoria")) |>
+    summarise(n_fam_cat = n(), dif_fam_cat = max(abs(s - y) / y), .by = .model)
+  d2 <- tb |>
+    filter(!agg_cat, agg_fam) |>
+    summarise(s = sum(y), .by = c(.model, mes)) |>
+    inner_join(tb |> filter(agg_cat, agg_fam) |> select(.model, mes, y), by = c(".model", "mes")) |>
+    summarise(n_cat_tot = n(), dif_cat_tot = max(abs(s - y) / y), .by = .model)
+  extra <- tb |> summarise(min_mean = min(y), finitos = all(is.finite(y)), .by = .model)
+  d1 |> left_join(d2, by = ".model") |> left_join(extra, by = ".model")
+}
+
+coh <- coherencia(bind_rows(fc_test, fc_benchmark |> mutate(.model = "benchmark__bu"))) |>
+  separate_wider_delim(.model, "__", names = c("estrategia", "metodo")) |>
+  mutate(coherente = n_fam_cat == 36 & n_cat_tot == 12 &
+           dif_fam_cat < 1e-6 & dif_cat_tot < 1e-6,
+         valido = coherente & finitos & min_mean > 0)
+
+coh_reconciliados <- coh |> filter(metodo != "base")
+stopifnot(all(coh_reconciliados$coherente), all(coh_reconciliados$finitos))
+
+coh |>
+  filter(estrategia == "arima") |>
+  arrange(factor(metodo, levels = names(nombres_metodo))) |>
+  bind_rows(coh_reconciliados |>
+              summarise(estrategia = "todas", metodo = "Todos los reconciliados",
+                        n_fam_cat = min(n_fam_cat), dif_fam_cat = max(dif_fam_cat),
+                        n_cat_tot = min(n_cat_tot), dif_cat_tot = max(dif_cat_tot),
+                        min_mean = min(min_mean), finitos = all(finitos),
+                        coherente = all(coherente), valido = all(valido))) |>
+  transmute(
+    `Base` = if_else(estrategia == "todas", "5 estrategias", "ARIMA"),
+    `Método` = coalesce(nombres_metodo[metodo], metodo),
+    `Sumas fam→cat` = n_fam_cat,
+    `Máx. dif. relativa fam→cat` = formatC(dif_fam_cat, format = "e", digits = 1),
+    `Sumas cat→total` = n_cat_tot,
+    `Máx. dif. relativa cat→total` = formatC(dif_cat_tot, format = "e", digits = 1),
+    `Mínimo .mean` = pesos(min_mean),
+    `Coherente` = if_else(coherente, "sí", "no")
+  ) |>
+  kable(align = "llrrrrrc")
+```
+
+::: {.notes}
+Comprobamos la coherencia mes por mes, en pesos: las 36 sumas de familias contra su categoría (3 categorías por 12 meses) y las 12 sumas de categorías contra el total, con tolerancia relativa de 1e-6. El pronóstico base sin reconciliar no es coherente (las diferencias llegan a `r fmt(100 * coh$dif_cat_tot[coh$estrategia == "arima" & coh$metodo == "base"], 1)`% entre categorías y total), que es la razón de reconciliar. Todos los enfoques reconciliados de las cinco estrategias dan diferencias del orden de 1e-16, es decir, cero numérico, todos los valores son finitos y el mínimo de `.mean` es `r pesos(min(coh_reconciliados$min_mean))`, así que no hay ceros ni negativos.
+
+Con el ETS en log revisamos que la reconciliación se haga sobre la escala original: fable revierte el logaritmo antes de reconciliar y las sumas cuadran en pesos (no son sumas de logaritmos), y no aparecieron warnings. No recortamos nada con `pmax()`.
+
+Sobre MinT con covarianza muestral completa (`mint_cov`), probado con `tryCatch`: `r mint_cov_estado`.
+:::
+
+# Evaluación
+
+```{r}
+#| label: accuracy-test
+acc_test <- bind_rows(fc_test, fc_benchmark |> mutate(.model = "benchmark__bu")) |>
+  accuracy(ventas_jer, measures = list(MASE = MASE, RMSSE = RMSSE),
+           by = c(".model", "categoria", "familia")) |>
+  separate_wider_delim(.model, "__", names = c("estrategia", "metodo"), cols_remove = FALSE)
+
+# Contraste con la fórmula explícita: solo las 12 fechas de prueba y escala de entrenamiento
+mase_formula <- bind_rows(fc_test, fc_benchmark |> mutate(.model = "benchmark__bu")) |>
+  mase_manual(ventas_jer) |>
+  select(.model, categoria, familia, n, MASE_formula = MASE)
+contraste <- acc_test |>
+  left_join(mase_formula, by = c(".model", "categoria", "familia")) |>
+  summarise(max_dif = max(abs(MASE - MASE_formula)), n_fechas = unique(n))
+stopifnot(contraste$max_dif < 1e-10, identical(contraste$n_fechas, 12L))
+
+conc_test <- acc_test |>
+  metrica_concurso(.by = c(estrategia, metodo)) |>
+  left_join(acc_test |> por_nivel(estrategia, metodo), by = c("estrategia", "metodo"))
+
+bench <- conc_test |> filter(estrategia == "benchmark")
+final_id <- c(estrategia = "arima", metodo = "shr")
+final_test <- conc_test |> filter(estrategia == final_id[["estrategia"]], metodo == final_id[["metodo"]])
+minimo_test <- conc_test |> filter(estrategia != "benchmark") |> slice_min(MASE_concurso, n = 1)
+receta_coincide <- ganador_cv$estrategia == final_id[["estrategia"]] && ganador_cv$metodo == final_id[["metodo"]]
+combos_test <- conc_test |> filter(estrategia != "benchmark", metodo != "base")
+n_combos <- nrow(combos_test)
+n_superan <- sum(combos_test$MASE_concurso < bench$MASE_concurso)
+td_ap_rango <- combos_test |> filter(metodo == "td_ap") |> pull(MASE_concurso)
+```
+
+```{r}
+#| label: tabla-test
+conc_test |>
+  filter(estrategia != "benchmark") |>
+  mutate(estrategia = factor(nombres_estrategia[estrategia], levels = nombres_estrategia),
+         metodo = factor(nombres_metodo[metodo], levels = nombres_metodo)) |>
+  select(estrategia, metodo, MASE_concurso) |>
+  arrange(metodo) |>
+  pivot_wider(names_from = metodo, values_from = MASE_concurso) |>
+  arrange(estrategia) |>
+  rename(`Estrategia base` = estrategia) |>
+  kable(digits = 3, caption = paste0(
+    "MASE concurso en la prueba (dic-2024 a nov-2025; 11 series sin el total). Benchmark (SNAIVE + bottom-up): ",
+    fmt(bench$MASE_concurso, 3)))
+```
+
+Final: **ARIMA + MinT shrink = `r fmt(final_test$MASE_concurso, 3)`** vs. benchmark `r fmt(bench$MASE_concurso, 3)` · mínimo observado: `r nombres_estrategia[minimo_test$estrategia]` + `r nombres_metodo[minimo_test$metodo]` = `r fmt(minimo_test$MASE_concurso, 3)`
+
+::: {.notes}
+Evaluamos con `accuracy(fc, ventas_jer, measures = list(MASE = MASE, RMSSE = RMSSE), by = c(".model", "categoria", "familia"))` contra la jerarquía completa, para que el denominador del MASE use toda la historia de entrenamiento. Lo contrastamos con la fórmula explícita (error absoluto medio de las 12 fechas de prueba entre el error del SNAIVE dentro de muestra, con T = 47 y 35 diferencias estacionales): la diferencia máxima entre ambos cálculos es `r formatC(contraste$max_dif, format = "e", digits = 1)` y cada serie se puntúa en exactamente `r contraste$n_fechas` fechas. La métrica del concurso promedia sin ponderar los MASE de las 11 series que no son el total; cada método tiene 11 MASE finitos y no usamos `na.rm`.
+
+El benchmark se ajusta solo con el entrenamiento: SNAIVE en cada serie y bottom-up.
+
+De las `r n_combos` combinaciones de estrategia base y método, `r n_superan` superan al benchmark. Las que no lo superan son las de top-down con proporciones históricas (MASE concurso entre `r fmt(min(td_ap_rango), 3)` y `r fmt(max(td_ap_rango), 3)`): confirman en la prueba lo que adelantaban las proporciones, porque reparten con un pasado en el que Bocatas pesaba menos y que no anticipa el salto de Carnes frías en 2025. En cambio, top-down con proporciones de los pronósticos funciona bien.
+
+El mínimo observado en la prueba es `r nombres_estrategia[minimo_test$estrategia]` + `r nombres_metodo[minimo_test$metodo]` (`r fmt(minimo_test$MASE_concurso, 3)`). No lo elegimos por dos razones. Primero, esa combinación no se pudo validar con `stretch_tsibble()`, porque top-down no funciona con la clave `.id`; solo tenemos para ella una ventana de 12 meses. Segundo, su estrategia base, el ETS en log sin reconciliar, fue la peor en la validación cruzada (`r fmt(cv_base$MASE_concurso[cv_base$.model == "lets"], 3)`, peor que el SNAIVE). Por eso su ventaja en la prueba es muy probablemente suerte de una sola ventana. La estrategia mixta, que elige un modelo distinto por serie, queda con MinT shrink en `r fmt(conc_test$MASE_concurso[conc_test$estrategia == "mixta" & conc_test$metodo == "shr"], 3)`, peor que ARIMA (`r fmt(final_test$MASE_concurso, 3)`) y que la combinación (`r fmt(conc_test$MASE_concurso[conc_test$estrategia == "combo" & conc_test$metodo == "shr"], 3)`) con el mismo método: elegir serie por serie con 6 orígenes sobreajusta el ruido de la validación cruzada.
+:::
+
+## Métrica del concurso vs. benchmark {.smaller}
+
+```{r}
+#| label: tabla-concurso
+seleccion_tabla <- tribble(
+  ~estrategia, ~metodo, ~rol,
+  "arima", "shr", "Final (mejor en CV)",
+  minimo_test$estrategia, minimo_test$metodo, "Mínimo observado en prueba",
+  "combo", "shr", "Alternativa cercana",
+  "arima", "base", "Sin reconciliar",
+  "arima", "bu", "Bottom-up",
+  "arima", "td_fp", "Top-down",
+  "arima", "mo", "Middle-out",
+  "arima", "td_ap", "Top-down histórico",
+  "mixta", "shr", "Selección por serie",
+  "benchmark", "bu", "Benchmark"
+)
+
+tabla_concurso <- seleccion_tabla |>
+  left_join(conc_test, by = c("estrategia", "metodo")) |>
+  left_join(bind_rows(cv_rec, benchmark_cv |> mutate(estrategia = "benchmark", metodo = "bu")) |>
+              select(estrategia, metodo, MASE_cv = MASE_concurso),
+            by = c("estrategia", "metodo")) |>
+  mutate(
+    dif = MASE_concurso - bench$MASE_concurso,
+    mejora = -100 * dif / bench$MASE_concurso
+  )
+
+tabla_concurso |>
+  transmute(
+    Rol = rol,
+    Enfoque = if_else(estrategia == "benchmark", "SNAIVE + bottom-up",
+                      paste(nombres_estrategia[estrategia], "+", nombres_metodo[metodo])),
+    `MASE concurso (prueba)` = fmt(MASE_concurso, 3),
+    `Dif. vs benchmark` = fmt(dif, 3),
+    `Mejora %` = paste0(fmt(mejora, 1), "%"),
+    `MASE concurso (CV)` = if_else(is.na(MASE_cv), "no aplica", fmt(MASE_cv, 3))
+  ) |>
+  kable(align = "llrrrr")
+```
+
+::: {.notes}
+Esta es la tabla del concurso. El enfoque final, ARIMA con MinT shrink, baja el MASE concurso de `r fmt(bench$MASE_concurso, 3)` a `r fmt(final_test$MASE_concurso, 3)` en la prueba, una mejora de `r fmt(100 * (1 - final_test$MASE_concurso / bench$MASE_concurso), 1)`%. Es el mejor en la validación cruzada y en la prueba queda dentro del grupo de enfoques prácticamente empatados (casi todos entre 1.10 y 1.20). La regla de selección se aplicó con la CV: el ganador de la CV es `r nombres_estrategia[ganador_cv$estrategia]` + `r nombres_metodo[ganador_cv$metodo]` y la receta final coincide con él (`r if (receta_coincide) "sí" else "no"`).
+
+Advertencia de una sola ventana: la prueba son 12 meses de un solo año. Diferencias de unas centésimas entre métodos de reconciliación pueden ser azar, así que no las tomamos como evidencia concluyente ni seguimos ajustando modelos hasta ganar en la prueba. Por eso pesa más que el enfoque gane en la CV (6 orígenes) y se mantenga bien en la prueba que el mínimo de una sola ventana. Reportamos por separado el mínimo observado y la elección; la diferencia entre ambos es `r fmt(final_test$MASE_concurso - minimo_test$MASE_concurso, 3)`.
+
+Entre las alternativas, (ETS + ARIMA) / 2 con MinT shrink queda muy cerca en la prueba; preferimos ARIMA solo porque es más simple y ganó en la CV. Top-down con proporciones históricas es el peor enfoque, y la selección por serie también queda por detrás de ARIMA y de la combinación.
+:::
+
+## Precisión por nivel y por familia {.smaller}
+
+```{r}
+#| label: tabla-niveles
+cols_nivel <- tribble(
+  ~estrategia, ~metodo, ~col,
+  "arima", "shr", "Final",
+  "arima", "base", "Base",
+  "arima", "bu", "BU",
+  "arima", "td_fp", "TD",
+  "arima", "mo", "MO",
+  minimo_test$estrategia, minimo_test$metodo, "Mín. prueba",
+  "benchmark", "bu", "Benchmark"
+)
+
+acc_sel <- acc_test |>
+  inner_join(cols_nivel, by = c("estrategia", "metodo")) |>
+  etiquetar()
+
+fila_serie <- acc_sel |>
+  select(nivel, serie, col, MASE) |>
+  pivot_wider(names_from = col, values_from = MASE) |>
+  left_join(acc_sel |> filter(col %in% c("Final", "Benchmark")) |>
+              select(serie, col, RMSSE) |>
+              pivot_wider(names_from = col, values_from = RMSSE, names_prefix = "RMSSE "),
+            by = "serie") |>
+  arrange(serie) |>
+  mutate(Serie = as.character(serie))
+
+fila_nivel <- acc_sel |>
+  summarise(MASE = mean(MASE), RMSSE = mean(RMSSE), .by = c(nivel, col)) |>
+  pivot_wider(names_from = col, values_from = c(MASE, RMSSE)) |>
+  transmute(nivel, Serie = paste("Promedio", tolower(nivel)),
+            Final = MASE_Final, Base = MASE_Base, BU = MASE_BU, TD = MASE_TD, MO = MASE_MO,
+            `Mín. prueba` = `MASE_Mín. prueba`, Benchmark = MASE_Benchmark,
+            `RMSSE Final` = RMSSE_Final, `RMSSE Benchmark` = RMSSE_Benchmark) |>
+  filter(nivel != "Total")
+
+bind_rows(fila_serie, fila_nivel) |>
+  transmute(Nivel = nivel, Serie, Final, Base, BU, TD, MO, `Mín. prueba`, Benchmark,
+            `RMSSE Final`, `RMSSE Benchmark`) |>
+  kable(digits = 2, align = "llrrrrrrrrr",
+        caption = paste0("MASE en la prueba (RMSSE al final). Final = ARIMA + MinT shrink; BU, TD, MO con ARIMA; ",
+                         "Mín. prueba = ", nombres_estrategia[minimo_test$estrategia], " + ",
+                         nombres_metodo[minimo_test$metodo], "."))
+
+ganador_nivel <- conc_test |>
+  filter(estrategia != "benchmark") |>
+  select(estrategia, metodo, Categoría, Familia, Total) |>
+  pivot_longer(c(Categoría, Familia, Total), names_to = "nivel", values_to = "MASE") |>
+  slice_min(MASE, n = 1, by = nivel, with_ties = FALSE) |>
+  mutate(txt = paste0(nivel, ": ", nombres_estrategia[estrategia], " + ", nombres_metodo[metodo],
+                      " (", fmt(MASE, 3), ")"))
+ganador_nivel_arima <- conc_test |>
+  filter(estrategia == "arima") |>
+  select(metodo, Categoría, Familia, Total) |>
+  pivot_longer(c(Categoría, Familia, Total), names_to = "nivel", values_to = "MASE") |>
+  slice_min(MASE, n = 1, by = nivel, with_ties = FALSE) |>
+  mutate(txt = paste0(nivel, ": ", nombres_metodo[metodo], " (", fmt(MASE, 3), ")"))
+peores_bench <- fila_serie |> filter(nivel != "Total", Final > Benchmark) |> pull(Serie)
+```
+
+::: {.notes}
+Por nivel, entre todas las combinaciones, gana: `r paste(ganador_nivel$txt, collapse = "; ")`. Ningún enfoque gana en los tres niveles y los ganadores cambian tanto de modelo base como de método, otra señal de que en una sola ventana las diferencias son ruidosas. Si dejamos fijo el ARIMA y cambiamos solo la reconciliación: `r paste(ganador_nivel_arima$txt, collapse = "; ")` (en el total, el ARIMA sin reconciliar empata con los top-down, que respetan ese pronóstico). El final obtiene `r fmt(final_test$Categoría, 3)` en categorías, `r fmt(final_test$Familia, 3)` en familias y `r fmt(final_test$Total, 3)` en el total: no es el mejor de ningún nivel por separado, pero es el que obtuvo el menor MASE concurso en la validación cruzada y queda cerca en los tres.
+
+Por familia, el enfoque final mejora al benchmark en `r 8 + 3 - length(peores_bench)` de las 11 series que puntúan; queda por detrás en `r if (length(peores_bench) == 0) "ninguna" else paste(peores_bench, collapse = " y ")`. Despensa es estable y casi repite el año anterior, así que el SNAIVE es difícil de superar ahí. Los errores más grandes son Carnes frías y Mostrador: en 2025 Carnes frías aceleró mucho más que su tendencia previa y ningún método lo anticipa del todo, aunque el final reduce su MASE frente al benchmark.
+
+Recordemos que el MASE no castiga igual en todas las series: se divide entre el error del SNAIVE en el entrenamiento, así que en series volátiles como Charolas o Bebidas el mismo error en pesos pesa menos, y las familias chicas pesan lo mismo que las grandes. Por eso miramos también el RMSSE y cada familia por separado, para asegurarnos de que el final no falle feo en ninguna.
+
+Tabla completa por nivel en la prueba: MASE y RMSSE promedio de cada nivel para todos los enfoques comparados y el benchmark (Categoría promedia 3 series y Familia 8; el concurso promedia las 11).
+
+```{r}
+#| label: tabla-niveles-completa
+acc_test |>
+  etiquetar() |>
+  summarise(MASE = mean(MASE), RMSSE = mean(RMSSE), .by = c(estrategia, metodo, nivel)) |>
+  pivot_wider(names_from = nivel, values_from = c(MASE, RMSSE), names_glue = "{.value} {nivel}") |>
+  left_join(conc_test |> select(estrategia, metodo, MASE_concurso), by = c("estrategia", "metodo")) |>
+  mutate(Enfoque = if_else(estrategia == "benchmark", "Benchmark (SNAIVE + bottom-up)",
+                           paste(nombres_estrategia[estrategia], "+", nombres_metodo[metodo]))) |>
+  arrange(MASE_concurso) |>
+  select(Enfoque, `MASE concurso` = MASE_concurso,
+         `MASE Total`, `MASE Categoría`, `MASE Familia`,
+         `RMSSE Total`, `RMSSE Categoría`, `RMSSE Familia`) |>
+  kable(digits = 3)
+```
+:::
+
+## Pronóstico vs. real en la prueba
+
+```{r}
+#| label: graf-test-familias
+#| fig-height: 5.3
+bind_rows(
+  fc_test |> filter(.model %in% c("arima__shr", paste(minimo_test$estrategia, minimo_test$metodo, sep = "__"))),
+  fc_benchmark |> mutate(.model = "benchmark__bu")
+) |>
+  filter(!is_aggregated(familia)) |>
+  as_tibble() |>
+  etiquetar() |>
+  mutate(enfoque = case_when(
+    .model == "arima__shr" ~ "Final: ARIMA + MinT shrink",
+    .model == "benchmark__bu" ~ "Benchmark",
+    .default = "Mínimo en prueba"
+  )) |>
+  ggplot(aes(x = as.Date(mes), y = .mean / 1000)) +
+  geom_line(data = ventas_jer |> filter(!is_aggregated(familia), mes >= yearmonth("2023 Dec")) |>
+              etiquetar() |> as_tibble(),
+            aes(y = total / 1000), color = col_total, linewidth = 0.8) +
+  geom_line(aes(color = enfoque), linewidth = 0.8) +
+  geom_vline(xintercept = as.Date(inicio_test) - 15, linetype = "dashed") +
+  facet_wrap(vars(serie), scales = "free_y", ncol = 4) +
+  scale_color_manual(values = c("Final: ARIMA + MinT shrink" = col_cat[["Mostrador"]],
+                                "Benchmark" = "grey60", "Mínimo en prueba" = col_cat[["Preparados"]])) +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b %y") +
+  labs(x = NULL, y = "Miles de pesos", color = NULL,
+       caption = "Blanco: real. Izquierda de la línea: último año de entrenamiento; derecha: prueba.") +
+  theme(legend.position = "top", axis.text.x = element_text(size = 9))
+```
+
+::: {.notes}
+Las ocho familias en la prueba. El benchmark copia el año anterior, así que falla en las familias que crecieron (Carnes frías, Quesos, Bocatas) y en los picos que cambian de tamaño (el diciembre de Charolas fue mucho más alto en 2024 que en 2023). El final sigue mejor el nivel de las familias que crecen, aunque se queda corto en Carnes frías. En Charolas todos los métodos sufren con el pico de diciembre y con abril de 2025, que fue inusualmente bajo.
+
+Conclusión de la evaluación: elegimos ARIMA + MinT shrink porque gana en la validación cruzada del entrenamiento, supera claramente al benchmark en la prueba, es competitivo en los tres niveles y no tiene ninguna familia catastrófica: su peor MASE es `r fmt(max(fila_serie$Final[fila_serie$nivel == "Familia"]), 2)` (`r fila_serie$Serie[fila_serie$nivel == "Familia"][which.max(fila_serie$Final[fila_serie$nivel == "Familia"])]`), donde el benchmark tiene `r fmt(fila_serie$Benchmark[fila_serie$nivel == "Familia"][which.max(fila_serie$Final[fila_serie$nivel == "Familia"])], 2)`. Pierde frente al benchmark en Despensa, que casi repitió el año anterior, y por muy poco en Charolas. Es una sola especificación automática para todas las series, lo que limita el riesgo de sobreajuste con 47 a 59 meses de datos.
+:::
+
+# Pronóstico final
+
+```{r}
+#| label: validar-entrega-def
+#| include: false
+validar_entrega <- function(fc, nombre, inicio = yearmonth("2025 Dec")) {
+  meses_esperados <- inicio + 0:11
+  problemas <- character()
+
+  if (!inherits(fc, "fbl_ts")) {
+    stop("El objeto no es un fable (fbl_ts). Debe ser la salida de forecast().")
+  }
+
+  if (!all(c("categoria", "familia") %in% key_vars(fc))) {
+    stop("El fable debe tener las claves 'categoria' y 'familia' de aggregate_key().")
+  }
+
+  idx <- fc[[index_var(fc)]]
+  if (!inherits(idx, "yearmonth")) {
+    problemas <- c(problemas, "El índice no es de clase yearmonth.")
+  }
+
+  modelos <- unique(fc$.model)
+  if (length(modelos) != 1 || modelos[1] != nombre) {
+    problemas <- c(problemas, sprintf(
+      "Debe haber un solo modelo llamado '%s'. Se encontró: %s",
+      nombre, paste(modelos, collapse = ", ")
+    ))
+  }
+
+  if (!identical(response_vars(fc), "total")) {
+    problemas <- c(problemas, "La variable pronosticada debe llamarse 'total'.")
+  }
+
+  tb <- fc |>
+    as_tibble() |>
+    transmute(
+      mes     = .data[[index_var(fc)]],
+      agg_cat = is_aggregated(categoria),
+      agg_fam = is_aggregated(familia),
+      categoria = as.character(categoria),
+      familia   = as.character(familia),
+      y = .mean
+    )
+
+  series_ok <- nrow(distinct(tb, categoria, familia)) == 12
+  if (!series_ok) {
+    problemas <- c(problemas, "El pronóstico debe incluir las 12 series de la jerarquía.")
+  }
+
+  meses_ok <- nrow(tb) == 144 &&
+    isTRUE(all.equal(sort(unique(as.Date(tb$mes))), as.Date(meses_esperados)))
+  if (!meses_ok) {
+    problemas <- c(problemas,
+      paste("El pronóstico debe cubrir exactamente 12 meses, de",
+            format(inicio), "a", format(inicio + 11)))
+  }
+
+  if (anyNA(tb$y) || any(tb$y <= 0)) {
+    problemas <- c(problemas, "Hay pronósticos faltantes, negativos o en cero.")
+  }
+
+  # Coherencia: familias -> categoría y categorías -> total.
+  # Solo se revisa si la estructura (series y meses) es correcta.
+  if (series_ok && meses_ok) {
+    suma_fam <- tb |>
+      filter(!agg_fam) |>
+      summarise(s = sum(y), .by = c(mes, categoria))
+    cat_tb <- tb |>
+      filter(!agg_cat, agg_fam) |>
+      select(mes, categoria, y)
+    tot_tb <- tb |>
+      filter(agg_cat, agg_fam) |>
+      select(mes, y)
+
+    d1 <- inner_join(suma_fam, cat_tb, by = c("mes", "categoria"))
+    d2 <- cat_tb |>
+      summarise(s = sum(y), .by = mes) |>
+      inner_join(tot_tb, by = "mes")
+
+    if (nrow(d1) != 36 || nrow(d2) != 12 ||
+        any(abs(d1$s - d1$y) / d1$y > 1e-6) ||
+        any(abs(d2$s - d2$y) / d2$y > 1e-6)) {
+      problemas <- c(problemas,
+        "El pronóstico no es coherente: las familias no suman su categoría o las categorías no suman el total.")
+    }
+  }
+
+  if (length(problemas) == 0) {
+    message("✔ Entrega válida.")
+  } else {
+    stop(paste0("✖ ", problemas, collapse = "\n"))
+  }
+  invisible(TRUE)
+}
+```
+
+```{r}
+#| label: pronostico-final
+#| echo: true
+equipo_2 <- ventas_jer |>                          # 59 meses
+  model(base = ARIMA(total)) |>                    # misma receta
+  reconcile(equipo_2 = min_trace(base, method = "mint_shrink")) |>
+  forecast(h = 12) |>
+  filter(.model == "equipo_2")
+```
+
+```{r}
+#| label: verificacion-final
+#| include: false
+fit_final <- ventas_jer |> model(base = ARIMA(total))
+spec_final <- fit_final |>
+  as_tibble() |>
+  transmute(categoria, familia, arima_59 = map_chr(base, model_sum)) |>
+  etiquetar() |>
+  arrange(serie) |>
+  left_join(tabla_spec |> select(serie, arima_47), by = "serie")
+cambios_orden <- spec_final |> filter(arima_59 != arima_47)
+
+final_tb <- equipo_2 |> as_tibble()
+check_final <- list(
+  clase = inherits(equipo_2, "fbl_ts"),
+  filas = nrow(equipo_2),
+  claves = nrow(distinct(final_tb, categoria, familia)),
+  meses_por_clave = final_tb |> count(categoria, familia) |> pull(n) |> unique(),
+  inicio = format(min(final_tb$mes)),
+  fin = format(max(final_tb$mes)),
+  finitos = all(is.finite(final_tb$.mean)),
+  positivos = all(final_tb$.mean > 0),
+  modelo = unique(final_tb$.model)
+)
+stopifnot(
+  check_final$clase, check_final$filas == 144, check_final$claves == 12,
+  identical(check_final$meses_por_clave, 12L), check_final$finitos,
+  check_final$positivos, identical(check_final$modelo, "equipo_2"),
+  min(final_tb$mes) == yearmonth("2025 Dec"), max(final_tb$mes) == yearmonth("2026 Nov")
+)
+coh_final <- coherencia(equipo_2)
+stopifnot(coh_final$n_fam_cat == 36, coh_final$n_cat_tot == 12,
+          coh_final$dif_fam_cat < 1e-6, coh_final$dif_cat_tot < 1e-6)
+
+total_2026 <- final_tb |> filter(is_aggregated(categoria)) |> summarise(s = sum(.mean)) |> pull(s)
+total_ult12 <- ventas_jer |> filter(is_aggregated(categoria), mes >= yearmonth("2024 Dec")) |>
+  as_tibble() |> summarise(s = sum(total)) |> pull(s)
+```
+
+```{r}
+#| label: validar-guardar
+#| echo: true
+validar_entrega(equipo_2, "equipo_2")
+save(equipo_2, file = "equipo_2.RData")
+```
+
+```{r}
+#| label: graf-final
+#| fig-height: 3.6
+#| fig-width: 12
+equipo_2 |>
+  mutate(int80 = hilo(total, 80)) |>
+  unpack_hilo(int80) |>
+  as_tibble() |>
+  etiquetar() |>
+  ggplot(aes(x = as.Date(mes))) +
+  geom_ribbon(aes(ymin = int80_lower / 1000, ymax = int80_upper / 1000), fill = col_cat[["Mostrador"]], alpha = 0.3) +
+  geom_line(data = ventas_jer |> filter(mes >= yearmonth("2023 Jan")) |> etiquetar() |> as_tibble(),
+            aes(y = total / 1000), color = col_total, linewidth = 0.5) +
+  geom_line(aes(y = .mean / 1000), color = col_cat[["Mostrador"]], linewidth = 0.8) +
+  facet_wrap(vars(serie), scales = "free_y", ncol = 6) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  labs(x = NULL, y = "Miles de pesos") +
+  theme_oscuro(base_size = 11)
+```
+
+::: {.notes}
+Reajustamos la misma receta con los 59 meses (enero de 2021 a noviembre de 2025): `ARIMA(total)` automático en cada una de las 12 series y `min_trace(method = "mint_shrink")`. No reutilizamos el ajuste de 47 meses; se vuelven a estimar órdenes, parámetros y la covarianza de los residuos, igual que en cada origen de la validación cruzada. Con más datos, `r nrow(cambios_orden)` de las 12 series cambian de orden ARIMA (`r if (nrow(cambios_orden) == 0) "ninguna" else paste0(cambios_orden$serie, ": ", cambios_orden$arima_59, collapse = "; ")`).
+
+Antes de guardar comprobamos, además de `validar_entrega()`, que el objeto es un fable con un solo modelo `equipo_2`, `r check_final$filas` filas, `r check_final$claves` claves con `r check_final$meses_por_clave` meses cada una, de `r check_final$inicio` a `r check_final$fin`, con todos los `.mean` finitos y positivos (mínimo `r pesos(min(final_tb$.mean))`), y coherente en las 36 + 12 sumas. La validación oficial imprime "✔ Entrega válida." y después se guarda `equipo_2.RData`. El pronóstico del total para diciembre de 2025 a noviembre de 2026 suma `r pesos(total_2026)`, `r fmt(100 * (total_2026 / total_ult12 - 1), 1)`% más que los últimos 12 meses observados.
+
+Respuesta a la pregunta central: conviene pronosticar cada nivel y reconciliar, aunque la ganancia frente a sumar familias es moderada. Con ARIMA, MinT shrink le gana a bottom-up en la validación cruzada (`r fmt(cv_rec$MASE_concurso[cv_rec$estrategia == "arima" & cv_rec$metodo == "shr"], 3)` contra `r fmt(cv_rec$MASE_concurso[cv_rec$estrategia == "arima" & cv_rec$metodo == "bu"], 3)`), y en la prueba quedan casi empatados (`r fmt(final_test$MASE_concurso, 3)` contra `r fmt(conc_test$MASE_concurso[conc_test$estrategia == "arima" & conc_test$metodo == "bu"], 3)`). Con las otras bases la ventaja de MinT shrink sobre bottom-up en la prueba es más clara: `r paste0(nombres_estrategia[c("ets", "lets", "combo")], " ", fmt(conc_test$MASE_concurso[match(paste(c("ets", "lets", "combo"), "shr"), paste(conc_test$estrategia, conc_test$metodo))], 3), " contra ", fmt(conc_test$MASE_concurso[match(paste(c("ets", "lets", "combo"), "bu"), paste(conc_test$estrategia, conc_test$metodo))], 3), collapse = "; ")`. Lo que no conviene es repartir desde arriba con proporciones históricas: las proporciones cambian (en el entrenamiento Bocatas y Charolas ganan participación, y en 2025 Carnes frías da un salto) y ese enfoque queda peor que el benchmark. MinT funciona porque usa la información de los tres niveles y la covarianza de sus errores: el total y las categorías son más suaves y le pasan a las familias señal de nivel que ellas solas no ven. La mejora frente al benchmark en la prueba es de `r fmt(100 * (1 - final_test$MASE_concurso / bench$MASE_concurso), 1)`%, aunque viene de una sola ventana y no garantiza el resultado de 2026.
+:::
